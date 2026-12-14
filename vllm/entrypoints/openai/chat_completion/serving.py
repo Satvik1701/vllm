@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import functools
 import itertools
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -52,6 +53,7 @@ from vllm.entrypoints.serve.engine.protocol import (
     PromptTokenUsageInfo,
     UsageInfo,
 )
+from vllm.entrypoints.serve.insert import api_router as insert_api
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, should_include_usage
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
@@ -414,7 +416,12 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
-                generator = self.engine_client.generate(
+                generate = self.engine_client.generate
+                if insert_api.insertable(request):
+                    generate = functools.partial(
+                        insert_api.generate, self.engine_client, request.request_id
+                    )
+                generator = generate(
                     engine_input,
                     sampling_params,
                     sub_request_id,

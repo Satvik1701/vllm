@@ -60,6 +60,13 @@ class StreamingUpdate:
         )
 
 
+def is_insert(update: StreamingUpdate | None) -> bool:
+    """A streaming chunk sent with extra_args {"insert": True} cuts the running
+    chunk at its next output (see vllm/entrypoints/serve/insert)."""
+    params = update.sampling_params if update is not None else None
+    return bool(params is not None and (params.extra_args or {}).get("insert"))
+
+
 class Request:
     def __init__(
         self,
@@ -255,6 +262,8 @@ class Request:
         self.resumable = resumable
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
+        # An insert is queued: stop the running chunk at its next output.
+        self.stop_for_insert = False
 
         # If True, request should be aborted immediately after being added to
         # the scheduler so the connector's request_finished hook runs.
