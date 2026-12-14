@@ -89,7 +89,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.request import Request, RequestStatus, StreamingUpdate, is_insert
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -1971,7 +1971,12 @@ class Scheduler(SchedulerInterface):
         Discards the last sampled output token from the prior input chunk.
         Returns False if the update was dropped for exceeding max_model_len.
         """
-        new_num_tokens = session.num_tokens - 1 + len(update.prompt_token_ids or ())
+        # An insert keeps the final sampled token too: the reply was cut, not
+        # stopped, and the client has already streamed it.
+        drop = 0 if is_insert(update) else 1
+        session.stop_for_insert = False
+        session.stop_reason = None
+        new_num_tokens = session.num_tokens - drop + len(update.prompt_token_ids or ())
         if new_num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
             logger.warning(
                 "Dropping streaming update for request %s: session would "
@@ -1982,8 +1987,8 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
-        # Keep all output tokens but the final sampled one.
-        keep_end = session.num_tokens - 1
+        # Keep all output tokens but the final sampled one (an insert keeps it).
+        keep_end = session.num_tokens - drop
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
@@ -2661,6 +2666,7 @@ class Scheduler(SchedulerInterface):
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
                 finish_reason = request.get_finished_reason()
+                stop_reason = request.stop_reason
                 finished = self._handle_stopped_request(request)
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
@@ -2713,7 +2719,7 @@ class Scheduler(SchedulerInterface):
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
-                        stop_reason=request.stop_reason,
+                        stop_reason=stop_reason if stopped else request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
                         spec_decode_metrics=(
@@ -3067,6 +3073,11 @@ class Scheduler(SchedulerInterface):
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
 
+        if new_token_ids and not stopped and not is_stale and request.stop_for_insert:
+            request.status = RequestStatus.FINISHED_STOPPED
+            request.stop_reason = "insert"
+            stopped = True
+
         if not is_stale and request.num_output_placeholders > 0:
             # Resolve all returned tokens, including those trimmed at a stop.
             request.num_output_placeholders -= num_new_tokens
@@ -3233,6 +3244,7 @@ class Scheduler(SchedulerInterface):
                 assert existing.streaming_queue is not None, "duplicate request id"
                 # Queue next input chunk (or finished sentinel).
                 existing.streaming_queue.append(update)
+                existing.stop_for_insert |= is_insert(update)
             elif update is not None:
                 # Commence next input chunk.
                 self._update_request_as_session(existing, update)
